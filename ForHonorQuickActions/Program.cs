@@ -15,7 +15,17 @@ internal static class Program
         Application.SetCompatibleTextRenderingDefault(false);
         var startedWithWindows = Array.Exists(args,
             delegate(string argument) { return string.Equals(argument, "--startup", StringComparison.OrdinalIgnoreCase); });
-        Application.Run(new MainForm(startedWithWindows));
+        using (var instance = new ApplicationInstance())
+        {
+            if (!instance.IsPrimary) return;
+            using (var form = new MainForm(startedWithWindows))
+            using (var activation = new Timer { Interval = 250 })
+            {
+                activation.Tick += delegate { if (instance.ActivationRequested()) form.ActivateExistingInstance(); };
+                activation.Start();
+                Application.Run(form);
+            }
+        }
     }
 }
 }

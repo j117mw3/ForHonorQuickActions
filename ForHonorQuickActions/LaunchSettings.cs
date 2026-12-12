@@ -230,30 +230,4 @@ internal sealed class DarkSlider : System.Windows.Forms.Control
     }
 }
 
-internal sealed class AnimatedButton : System.Windows.Forms.Button
-{
-    public AnimatedButton()
-    {
-        FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-        FlatAppearance.BorderSize = 1;
-        Cursor = System.Windows.Forms.Cursors.Hand;
-    }
-
-    public void SetColors(Color normal, Color hover)
-    {
-        BackColor = normal;
-        FlatAppearance.MouseOverBackColor = hover;
-        FlatAppearance.MouseDownBackColor = Blend(normal, Color.Black, 0.18f);
-    }
-
-    private static Color Blend(Color from, Color to, float amount)
-    {
-        return Color.FromArgb(
-            (int)(from.R + (to.R - from.R) * amount),
-            (int)(from.G + (to.G - from.G) * amount),
-            (int)(from.B + (to.B - from.B) * amount));
-    }
-
-}
-
 }

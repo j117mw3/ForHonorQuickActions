@@ -1,16 +1,14 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
-using System.Management;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
-using System.ServiceProcess;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -35,26 +33,37 @@ internal class ProcessTarget : IDisposable
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(IntPtr handle, uint exitCode);
 
+    public bool TerminationAttempted;
+    public bool TerminationAccepted;
+    public bool EvidenceUnavailable;
+
     public static ProcessTarget Capture(Process process)
     {
-        var target = new ProcessTarget { Pid = process.Id, Name = process.ProcessName, Process = process };
-        target.identityHandle = OpenProcess(0x101000, false, target.Pid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
-        if (target.identityHandle != IntPtr.Zero)
+        var target = Capture(process.Id, process.ProcessName);
+        target.Process = process;
+        return target;
+    }
+
+    public static ProcessTarget Capture(int pid, string name)
+    {
+        var target = new ProcessTarget { Pid = pid, Name = name };
+        target.identityHandle = OpenProcess(0x101000, false, pid);
+        if (target.identityHandle == IntPtr.Zero)
         {
-            long created, exited, kernel, user;
-            if (GetProcessTimes(target.identityHandle, out created, out exited, out kernel, out user))
-                target.Created = DateTime.FromFileTimeUtc(created).Ticks;
-            var path = new StringBuilder(32768); int length = path.Capacity;
-            if (QueryFullProcessImageName(target.identityHandle, 0, path, ref length)) target.Path = path.ToString();
+            target.Error = Marshal.GetLastWin32Error();
+            target.EvidenceUnavailable = true;
+            // Only a successful native snapshot can establish absence.
+            try { target.Exited = !ProcessCatalog.Read().Any(p => p.Pid == pid); }
+            catch (Win32Exception) { }
             return target;
         }
-        try { target.Created = process.StartTime.ToUniversalTime().Ticks; } catch (Win32Exception) { }
-        catch (InvalidOperationException) { target.Exited = true; }
-        try { target.Path = process.MainModule.FileName; } catch (Win32Exception) { }
-        catch (InvalidOperationException) { target.Exited = true; }
-        // Opening and retaining this handle anchors exit checks to this object, not a later PID reuse.
-        try { var handle = process.Handle; } catch (Win32Exception ex) { target.Error = ex.NativeErrorCode; }
-        catch (InvalidOperationException) { target.Exited = true; }
+        long created, exited, kernel, user;
+        if (GetProcessTimes(target.identityHandle, out created, out exited, out kernel, out user))
+            target.Created = DateTime.FromFileTimeUtc(created).Ticks;
+        else { target.Error = Marshal.GetLastWin32Error(); target.EvidenceUnavailable = true; }
+        var path = new StringBuilder(32768); int length = path.Capacity;
+        if (QueryFullProcessImageName(target.identityHandle, 0, path, ref length)) target.Path = path.ToString();
+        else { target.Error = Marshal.GetLastWin32Error(); target.EvidenceUnavailable = true; }
         return target;
     }
 
@@ -70,16 +79,18 @@ internal class ProcessTarget : IDisposable
         }
         try
         {
-            if (Process.HasExited) { Exited = true; return false; }
-            return true;
+            if (!ProcessCatalog.Read().Any(p => p.Pid == Pid)) { Exited = true; return false; }
         }
-        catch (InvalidOperationException) { Exited = true; return false; }
-        catch (Win32Exception ex) { Error = ex.NativeErrorCode; return true; }
+        catch (Win32Exception ex) { Error = ex.NativeErrorCode; }
+        EvidenceUnavailable = true;
+        return true;
     }
 
     public virtual void TryKill()
     {
-        if (!IsAlive()) return;
+        if (TerminationAttempted || !IsAlive()) return;
+        TerminationAttempted = true;
+        if (Created == 0 || string.IsNullOrEmpty(Path)) { if (Error == 0) Error = 13; return; }
         IntPtr terminationHandle = OpenProcess(0x101001, false, Pid);
         if (terminationHandle == IntPtr.Zero) { Error = Marshal.GetLastWin32Error(); IsAlive(); return; }
         try
@@ -88,7 +99,12 @@ internal class ProcessTarget : IDisposable
             if (Created == 0 || !GetProcessTimes(terminationHandle, out created, out exited, out kernel, out user))
             { Error = Created == 0 ? 13 : Marshal.GetLastWin32Error(); return; }
             if (DateTime.FromFileTimeUtc(created).Ticks != Created) { Exited = true; return; }
-            Error = TerminateProcess(terminationHandle, 1) ? 0 : Marshal.GetLastWin32Error();
+            var image = new StringBuilder(32768); int length = image.Capacity;
+            if (!QueryFullProcessImageName(terminationHandle, 0, image, ref length))
+            { Error = Marshal.GetLastWin32Error(); return; }
+            if (!string.Equals(Path, image.ToString(), StringComparison.OrdinalIgnoreCase)) { Error = 13; return; }
+            TerminationAccepted = TerminateProcess(terminationHandle, 1);
+            Error = TerminationAccepted ? 0 : Marshal.GetLastWin32Error();
         }
         finally { CloseHandle(terminationHandle); }
     }
@@ -101,7 +117,9 @@ internal sealed class StopResult : IDisposable
     public readonly List<ProcessTarget> Targets = new List<ProcessTarget>();
     public readonly List<int> EnumerationErrors = new List<int>();
     public long ElapsedMilliseconds;
-    public bool Succeeded { get { return EnumerationErrors.Count == 0 && Targets.All(t => !t.IsAlive()); } }
+    public bool NewProcessDetected;
+    public bool VerifiedAbsent;
+    public bool Succeeded { get { return VerifiedAbsent && !NewProcessDetected && EnumerationErrors.Count == 0 && Targets.All(t => !t.IsAlive()); } }
     public void Dispose() { foreach (var target in Targets) target.Dispose(); }
 }
 
@@ -110,20 +128,22 @@ internal static class ProcessStopper
     public static StopResult Stop(IEnumerable<string> names, int budget, int quiet)
     {
         var result = new StopResult();
+        var originals = new List<ProcessTarget>();
+        bool firstScan = true;
         return StopCore(delegate
         {
             var captured = new List<ProcessTarget>();
-            foreach (var name in names.Distinct(StringComparer.OrdinalIgnoreCase))
+            var wanted = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+            try
             {
-                Process[] processes;
-                try { processes = Process.GetProcessesByName(name); }
-                catch (Win32Exception ex) { result.EnumerationErrors.Add(ex.NativeErrorCode); continue; }
-                foreach (var process in processes)
+                foreach (var entry in ProcessCatalog.Read().Where(p => wanted.Contains(p.Name)))
                 {
-                    try { captured.Add(ProcessTarget.Capture(process)); }
-                    catch (InvalidOperationException) { process.Dispose(); }
+                    var original = originals.FirstOrDefault(t => t.Pid == entry.Pid && t.IsAlive());
+                    captured.Add(original ?? ProcessTarget.Capture(entry.Pid, entry.Name));
                 }
             }
+            catch (Win32Exception ex) { result.EnumerationErrors.Add(ex.NativeErrorCode); }
+            if (firstScan) { originals.AddRange(captured); firstScan = false; }
             return captured;
         }, budget, quiet, result);
     }
@@ -132,21 +152,37 @@ internal static class ProcessStopper
     {
         result = result ?? new StopResult();
         var clock = Stopwatch.StartNew();
-        long lastSeen = 0;
+        result.Targets.AddRange(scan());
+        // The first operation after capture is termination, with no service probe or delay.
+        foreach (var target in result.Targets)
+        {
+            if (clock.ElapsedMilliseconds >= budget) break;
+            target.TryKill();
+            if (target.TerminationAttempted) IncidentReporting.Record("termination", target.TerminationAccepted ? "success" : "refused",
+                target.Pid, target.Error, clock.ElapsedMilliseconds, target.Created);
+        }
+        long absentSince = -1;
         while (clock.ElapsedMilliseconds < budget)
         {
+            bool alive = result.Targets.Any(t => t.IsAlive());
             bool found = false;
             foreach (var candidate in scan())
             {
-                found = true;
-                var existing = result.Targets.FirstOrDefault(t => t.Pid == candidate.Pid && t.Created == candidate.Created && t.IsAlive());
-                if (existing != null) { if (!ReferenceEquals(candidate, existing)) candidate.Dispose(); }
-                else { existing = candidate; result.Targets.Add(existing); }
-                if (clock.ElapsedMilliseconds < budget) existing.TryKill();
+                if (candidate.IsAlive())
+                {
+                    found = true;
+                    if (!result.Targets.Any(t => t.Pid == candidate.Pid && t.Created == candidate.Created))
+                        result.NewProcessDetected = true;
+                }
+                if (!result.Targets.Contains(candidate)) candidate.Dispose();
             }
-            foreach (var target in result.Targets) target.IsAlive();
-            if (found) lastSeen = clock.ElapsedMilliseconds;
-            if (!found && clock.ElapsedMilliseconds - lastSeen >= quiet) break;
+            if (result.NewProcessDetected || result.EnumerationErrors.Count != 0) break;
+            if (!alive && !found)
+            {
+                if (absentSince < 0) absentSince = clock.ElapsedMilliseconds;
+                if (clock.ElapsedMilliseconds - absentSince >= quiet) { result.VerifiedAbsent = true; break; }
+            }
+            else absentSince = -1;
             Thread.Sleep((int)Math.Min(50, Math.Max(0, budget - clock.ElapsedMilliseconds)));
         }
         result.ElapsedMilliseconds = clock.ElapsedMilliseconds;
@@ -293,13 +329,12 @@ internal static class RecoveryHelper
         var captured = new List<ProcessTarget>();
         try
         {
-            // Validate every target before any service or process mutation.
+            // Validate every original target before requesting process termination.
             foreach (var identity in request.Targets)
             {
-                Process process;
-                try { process = Process.GetProcessById(identity.Pid); }
-                catch (ArgumentException) { continue; }
-                var target = ProcessTarget.Capture(process); captured.Add(target);
+                var entry = ProcessCatalog.Read().FirstOrDefault(p => p.Pid == identity.Pid);
+                if (entry == null) continue;
+                var target = ProcessTarget.Capture(entry.Pid, entry.Name); captured.Add(target);
                 if (!target.IsAlive()) continue;
                 if (identity.Created == 0 || identity.Path == null || target.Created != identity.Created ||
                     !string.Equals(target.Path, identity.Path, StringComparison.OrdinalIgnoreCase) ||
@@ -310,16 +345,9 @@ internal static class RecoveryHelper
                 }
             }
             if (captured.All(t => !t.IsAlive())) { response.Outcome = "success"; return response; }
-            var serviceSteps = new RecoveryResponse();
-            var serviceTask = Task.Run(delegate { StopEacServices(serviceSteps); });
-            if (serviceTask.Wait(20000)) response.Steps.AddRange(serviceSteps.Steps);
-            else response.Steps.Add(new RecoveryStep { Stage = "service-discovery", Outcome = "timeout", Milliseconds = 20000 });
             var clock = Stopwatch.StartNew();
-            while (clock.ElapsedMilliseconds < 10000 && captured.Any(t => t.IsAlive()))
-            {
-                foreach (var target in captured) target.TryKill();
-                Thread.Sleep(50);
-            }
+            foreach (var target in captured) target.TryKill();
+            while (clock.ElapsedMilliseconds < 10000 && captured.Any(t => t.IsAlive())) Thread.Sleep(50);
             foreach (var target in captured) response.Steps.Add(new RecoveryStep { Stage = "termination",
                 Outcome = target.IsAlive() ? "survived" : "exited", Pid = target.Pid, Error = target.Error, Milliseconds = clock.ElapsedMilliseconds });
             if (captured.All(t => !t.IsAlive())) response.Outcome = "success";
@@ -327,61 +355,6 @@ internal static class RecoveryHelper
         }
         catch (Exception) { response.Steps.Add(new RecoveryStep { Stage = "helper", Outcome = "unavailable" }); return response; }
         finally { foreach (var target in captured) target.Dispose(); }
-    }
-
-    private static void StopEacServices(RecoveryResponse response)
-    {
-        var clock = Stopwatch.StartNew();
-        try
-        {
-            var options = new EnumerationOptions { Timeout = TimeSpan.FromSeconds(3), ReturnImmediately = false };
-            using (var search = new ManagementObjectSearcher("root\\cimv2",
-                "SELECT Name, PathName, ServiceType FROM Win32_Service WHERE Name='EasyAntiCheat' OR Name='EasyAntiCheat_EOS'", options))
-            using (var services = search.Get())
-            foreach (ManagementObject service in services)
-            {
-                using (service)
-                {
-                    if (clock.ElapsedMilliseconds >= 20000) break;
-                    string name = (string)service["Name"];
-                    var step = new RecoveryStep { Stage = name == "EasyAntiCheat_EOS" ? "eac-eos-service" : "eac-service" };
-                    response.Steps.Add(step);
-                    string command = (string)service["PathName"];
-                    string path = null;
-                    if (!string.IsNullOrEmpty(command))
-                    {
-                        if (command.StartsWith("\"")) { int end = command.IndexOf('"', 1); if (end > 1) path = command.Substring(1, end - 1); }
-                        else { int end = command.IndexOf(".exe", StringComparison.OrdinalIgnoreCase); if (end >= 0) path = command.Substring(0, end + 4); }
-                    }
-                    string type = Convert.ToString(service["ServiceType"]);
-                    if (path == null || !System.IO.Path.IsPathRooted(path) ||
-                        !string.Equals(System.IO.Path.GetFileName(path), name + ".exe", StringComparison.OrdinalIgnoreCase) ||
-                        (type != "Own Process" && type != "Share Process") || !TrustedEacBinary(path))
-                    { step.Outcome = "identity-unavailable"; continue; }
-                    if (clock.ElapsedMilliseconds >= 20000) { step.Outcome = "timeout"; break; }
-                    try
-                    {
-                        using (var controller = new ServiceController(name))
-                        {
-                            if (controller.Status == ServiceControllerStatus.Stopped) step.Outcome = "already-stopped";
-                            else if (!controller.CanStop && controller.Status != ServiceControllerStatus.StopPending) step.Outcome = "refused";
-                            else
-                            {
-                                if (clock.ElapsedMilliseconds >= 20000) { step.Outcome = "timeout"; break; }
-                                if (controller.Status != ServiceControllerStatus.StopPending) controller.Stop();
-                                controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromMilliseconds(Math.Max(1, 20000 - clock.ElapsedMilliseconds)));
-                                step.Outcome = "stopped";
-                            }
-                        }
-                    }
-                    catch (System.ServiceProcess.TimeoutException) { step.Outcome = "timeout"; }
-                    catch (Win32Exception ex) { step.Outcome = "refused"; step.Error = ex.NativeErrorCode; }
-                    catch (InvalidOperationException ex) { step.Outcome = "refused"; var native = ex.InnerException as Win32Exception; if (native != null) step.Error = native.NativeErrorCode; }
-                    step.Milliseconds = clock.ElapsedMilliseconds;
-                }
-            }
-        }
-        catch (Exception) { response.Steps.Add(new RecoveryStep { Stage = "service-discovery", Outcome = "unavailable" }); }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -395,7 +368,7 @@ internal static class RecoveryHelper
     }
     [DllImport("wintrust.dll", ExactSpelling = true)]
     private static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
-    private static bool TrustedEacBinary(string path)
+    internal static bool TrustedEacBinary(string path)
     {
         IntPtr filePath = Marshal.StringToCoTaskMemUni(path);
         IntPtr file = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TrustFile)));

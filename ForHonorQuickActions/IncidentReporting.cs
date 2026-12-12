@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -30,7 +30,7 @@ internal static class IncidentReporting
     public const string Endpoint = "https://for-honor-recovery-reports.mrassetto.workers.dev/reports";
     private static readonly Queue<IncidentEvent> timeline = new Queue<IncidentEvent>();
     private static readonly object sync = new object();
-    private static readonly string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ForHonorQuickActions", "reports");
+    internal static string ReportsFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ForHonorQuickActions", "reports");
     public static bool Configured { get { return Endpoint.StartsWith("https://", StringComparison.Ordinal); } }
     public static void Record(string stage, string outcome, int pid = 0, int error = 0, long milliseconds = 0, long created = 0)
     {
@@ -73,9 +73,9 @@ internal static class IncidentReporting
     {
         try
         {
-            Directory.CreateDirectory(folder);
-            File.WriteAllText(Path.Combine(folder, report.IncidentId + ".json"), Serialize(report), new UTF8Encoding(false));
-            foreach (var old in new DirectoryInfo(folder).GetFiles("*.json").OrderByDescending(f => f.LastWriteTimeUtc).Skip(20)) old.Delete();
+            Directory.CreateDirectory(ReportsFolder);
+            File.WriteAllText(Path.Combine(ReportsFolder, report.IncidentId + ".json"), Serialize(report), new UTF8Encoding(false));
+            foreach (var old in new DirectoryInfo(ReportsFolder).GetFiles("*.json").OrderByDescending(f => f.LastWriteTimeUtc).Skip(20)) old.Delete();
             return true;
         }
         catch (IOException) { return false; }

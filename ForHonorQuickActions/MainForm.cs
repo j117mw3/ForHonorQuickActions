@@ -1,6 +1,7 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -11,6 +12,7 @@ namespace ForHonorQuickActions
 {
 internal sealed partial class MainForm : Form
 {
+    private const int WindowCornerRadius = 17;
     private readonly AppPreferences preferences;
     private readonly ToolTip toolTips = new ToolTip();
     private Panel titleBar, mainPanel, settingsPanel, defaultLaunchPanel, appearancePanel;
@@ -25,10 +27,22 @@ internal sealed partial class MainForm : Form
     private NotifyIcon trayIcon;
     private ToolStripMenuItem trayGameToggleItem, trayGameRestartItem;
     private ToolStripMenuItem trayUbisoftToggleItem, trayUbisoftRestartItem;
+    private ToolStripMenuItem trayStopBothItem, trayAccountsItem;
     private Timer gameStateTimer;
     private GameOverlay gameOverlay;
     private Screen forHonorScreen;
-    private bool isRunning, gameIsRunning, waitingForGameStart, overlayShownForCurrentGame;
+    private readonly ActionCoordinator coordinator = new ActionCoordinator();
+    private bool isRunning { get { return coordinator.IsBusy; } set { coordinator.IsBusy = value; } }
+    private bool gameIsRunning, waitingForGameStart, overlayShownForCurrentGame;
+    internal Func<bool> GameExists = ProcessActions.IsForHonorRunning;
+    internal bool SuppressBackgroundRefresh = false;
+    internal Func<bool> LaunchObserved = delegate { return ProcessActions.ForHonorPresence() == true; };
+    internal Func<CleanupState> CleanupProbe = EacStatus.Read;
+    internal Func<Func<CleanupState>, Task<CleanupState>> CleanupRunner = delegate(Func<CleanupState> probe) { return CleanupGate.WaitAsync(probe); };
+    internal Func<LaunchPlatform, GameLaunchTarget> TargetFinder = GameLocator.FindLaunchTarget;
+    internal Action<GameLaunchTarget> LaunchSender = delegate(GameLaunchTarget target) { target.Start(); };
+    internal Func<System.Collections.Generic.IEnumerable<string>, bool, Task<StopResult>> StopRunner =
+        delegate(System.Collections.Generic.IEnumerable<string> names, bool quiet) { return Task.Run(delegate { return ProcessActions.Stop(names, quiet); }); };
     private bool isFadingOut, showingSettings, loadingSettings, stateRefreshPending;
     private bool settingsControlsCreated;
     private bool startupBackgroundMode;
@@ -83,6 +97,7 @@ internal sealed partial class MainForm : Form
         gameStateTimer.Tick += delegate { RefreshGameState(); };
         Shown += delegate
         {
+            if (SuppressBackgroundRefresh) return;
             RefreshGameState();
             gameStateTimer.Start();
             if (startMinimized) BeginInvoke(new Action(delegate { WindowState = FormWindowState.Minimized; }));
@@ -100,15 +115,15 @@ internal sealed partial class MainForm : Form
             Size = size,
             TabStop = false
         };
-        button.FlatAppearance.BorderColor = Lighten(color, 45);
         button.SetColors(color, Lighten(color, 20));
         return button;
     }
 
     private AnimatedButton MakeChromeButton(string text, Point location, int width)
     {
-        var button = MakeButton(text, location, new Size(width, 43), Color.FromArgb(14, 29, 43), 12F);
-        button.FlatAppearance.BorderSize = 0;
+        var button = MakeButton(text, location, new Size(width, 43), titleBar.BackColor, 12F);
+        button.ForeColor = Color.FromArgb(218, 227, 239);
+        button.TitleBarButton = true;
         return button;
     }
 
@@ -175,14 +190,18 @@ internal sealed partial class MainForm : Form
         mainPanel = new Panel { Location = new Point(1, 45), Size = new Size(428, 299), BackColor = Color.Transparent };
         var logo = new PictureBox
         {
-            Image = Icon == null ? null : Icon.ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom,
+            Image = Icon == null ? null : EdgeFadeAppearance.FeatheredLogo(Icon), SizeMode = PictureBoxSizeMode.Zoom,
             Location = new Point(28, 10), Size = new Size(56, 56)
         };
+        logo.Disposed += delegate { if (logo.Image != null) logo.Image.Dispose(); };
         var title = new Label
         {
             Text = "QUICK ACTIONS", ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 20F),
-            TextAlign = ContentAlignment.MiddleCenter, Location = new Point(88, 10), Size = new Size(314, 56)
+            TextAlign = ContentAlignment.MiddleCenter, Location = new Point(88, 10), Size = new Size(214, 56)
         };
+        title.Font = new Font("Segoe UI Semibold", 16F);
+        accountsButton = MakeButton("Accounts", new Point(308, 24), new Size(94, 30), Color.FromArgb(45, 55, 70), 9F);
+        accountsButton.Click += delegate { OpenAccounts(); };
         closeButton = MakeButton("Close For Honor", new Point(28, 76), new Size(374, 43), Color.FromArgb(165, 58, 58), 11F);
         restartButton = MakeButton("Close and reopen For Honor", new Point(28, 129), new Size(374, 43), Color.FromArgb(50, 101, 161), 11F);
         ubisoftToggleButton = MakeButton("Start Ubisoft", new Point(28, 182), new Size(182, 43), Color.FromArgb(50, 101, 161), 9.5F);
@@ -190,7 +209,7 @@ internal sealed partial class MainForm : Form
         cleanRestartButton = MakeButton("Clean restart (game + Ubisoft)", new Point(28, 235), new Size(374, 43), Color.FromArgb(116, 82, 168), 11F);
         mainPanel.Controls.AddRange(new Control[]
         {
-            logo, title, closeButton, restartButton, ubisoftToggleButton,
+            logo, title, accountsButton, closeButton, restartButton, ubisoftToggleButton,
             ubisoftRestartButton, cleanRestartButton
         });
     }
@@ -352,10 +371,14 @@ internal sealed partial class MainForm : Form
 
     private async Task RunActionAsync(ActionKind action)
     {
-        if (isRunning) return;
+        if (accountStore.Pending && action != ActionKind.Close && action != ActionKind.CloseBoth)
+        { OpenAccounts(); AccountMessage("Recover the interrupted switch before starting clients."); return; }
+        bool launches = action == ActionKind.Open || action == ActionKind.Restart || action == ActionKind.CleanRestart;
+        if (!coordinator.TryBegin(launches)) return;
         IncidentReporting.Record("action", action.ToString());
-        if ((action == ActionKind.Open || action == ActionKind.Restart || action == ActionKind.CleanRestart || action == ActionKind.Close) && HasUnresolvedGame())
-        { ShowRecovery(action); return; }
+        if ((action == ActionKind.Open || action == ActionKind.Restart || action == ActionKind.CleanRestart || action == ActionKind.Close || action == ActionKind.CloseBoth) && HasUnresolvedGame())
+        { ShowRecovery(action, !CanElevateUnresolved()); return; }
+        incident = null; issueUrl = null;
         isRunning = true;
         SetButtonsEnabled(false);
         try
@@ -364,7 +387,8 @@ internal sealed partial class MainForm : Form
             {
                 case ActionKind.Close:
                     SetStatus("Closing For Honor…");
-                    if (!await StopProcessesAsync(ProcessActions.GameProcesses, action)) return;
+                    if (!await StopProcessesAsync(ProcessActions.GameProcesses, action, action != ActionKind.Close)) return;
+                    coordinator.CancelLaunch(); waitingForGameStart = false;
                     SetStatus("For Honor closed.");
                     FinishAction();
                     break;
@@ -372,12 +396,18 @@ internal sealed partial class MainForm : Form
                     waitingForGameStart = false;
                     await LaunchGameAsync();
                     break;
+                case ActionKind.CloseBoth:
+                    SetStatus("Closing For Honor before Ubisoft…");
+                    if (!await StopProcessesAsync(ProcessActions.GameProcesses, action)) return;
+                    await CompleteStopBothAsync();
+                    break;
                 case ActionKind.Restart:
                     SetStatus("Closing For Honor…");
-                    if (!await StopProcessesAsync(ProcessActions.GameProcesses, action)) return;
-                    await LaunchGameAsync();
+                    if (!await StopProcessesAsync(ProcessActions.GameProcesses, action, action != ActionKind.Close)) return;
+                    await LaunchGameAsync(true);
                     break;
                 case ActionKind.UbisoftToggle:
+                    if (GameExists() || coordinator.LaunchOutstanding) { FinishAction(); SetStatus("Close For Honor first, or wait for its launch."); return; }
                     var ubisoftIsRunning = await Task.Run(delegate { return ProcessActions.IsUbisoftRunning(); });
                     if (ubisoftIsRunning)
                     {
@@ -389,50 +419,71 @@ internal sealed partial class MainForm : Form
                     else await LaunchUbisoftAsync();
                     break;
                 case ActionKind.UbisoftRestart:
+                    if (GameExists() || coordinator.LaunchOutstanding) { FinishAction(); SetStatus("Close For Honor first, or wait for its launch."); return; }
                     SetStatus("Restarting Ubisoft Connect…");
                     if (!await StopProcessesAsync(ProcessActions.UbisoftProcesses, action)) return;
                     await LaunchUbisoftAsync();
                     break;
                 case ActionKind.CleanRestart:
-                    SetStatus("Closing game, anti-cheat, and Ubisoft…");
-                    if (!await StopProcessesAsync(ProcessActions.CleanRestartProcesses, action)) return;
-                    await LaunchGameAsync();
+                    SetStatus("Closing For Honor…");
+                    if (!await StopProcessesAsync(ProcessActions.GameProcesses, action)) return;
+                    await CompleteCleanRestartAsync();
                     break;
             }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            SetStatus("Could not complete that action.");
-            MessageBox.Show(this, ex.Message, "For Honor Quick Actions", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            SetButtonsEnabled(true);
-            isRunning = false;
+            IncidentReporting.Record("helper", "unavailable");
+            FinishAction(); SetStatus("Could not complete that action.");
         }
     }
 
-    private async Task<bool> StopProcessesAsync(string[] processNames, ActionKind action)
+    private async Task<bool> StopProcessesAsync(string[] processNames, ActionKind action, bool quiet = true)
     {
-        var result = await Task.Run(delegate { return ProcessActions.Stop(processNames); });
-        foreach (var target in result.Targets) IncidentReporting.Record("normal-termination", target.IsAlive() ? "survived" : "exited",
-            target.Pid, target.Error, result.ElapsedMilliseconds, target.Created);
+        var result = await StopRunner(processNames, quiet);
+        foreach (var target in result.Targets)
+        {
+            IncidentReporting.Record("normal-termination", target.IsAlive() ? "survived" : "exited",
+                target.Pid, target.Error, result.ElapsedMilliseconds, target.Created);
+        }
         foreach (var error in result.EnumerationErrors) IncidentReporting.Record("enumeration", "unavailable", 0, error);
-        if (result.Succeeded) { result.Dispose(); ClearUnresolved(); return true; }
+        if (result.NewProcessDetected)
+        {
+            IncidentReporting.Record("observation", "process-present");
+            if (result.Targets.Any(t => t.Name.Equals("forhonor", StringComparison.OrdinalIgnoreCase) && t.IsAlive()))
+            { ClearUnresolved(); unresolved = result; }
+            else result.Dispose();
+            FinishAction(); SetStatus("Another instance appeared. Restart cancelled."); return false;
+        }
+        if (result.Succeeded) { result.Dispose(); ClearUnresolved(); coordinator.CancelLaunch(); return true; }
         if (result.Targets.Any(t => t.Name.Equals("forhonor", StringComparison.OrdinalIgnoreCase) && t.IsAlive()))
         {
             ClearUnresolved(); unresolved = result; incident = null; issueUrl = null;
-            ShowRecovery(action); return false;
+            ShowRecovery(action, !CanElevateUnresolved()); return false;
         }
         result.Dispose();
-            throw new InvalidOperationException("One or more requested processes could not be closed. Close them with Task Manager or run this app as administrator, then try again.");
+        FinishAction(); SetStatus("Could not verify process exit. Action cancelled."); return false;
     }
 
-    private async Task LaunchGameAsync()
+    private async Task LaunchGameAsync(bool absenceVerified = false)
     {
-        if (ProcessActions.IsForHonorRunning())
-        { SetStatus("For Honor is already running."); FinishAction(); return; }
+        if (GameExists())
+        { FinishAction(); SetStatus("For Honor is already running or its state is unavailable."); return; }
+        if (!absenceVerified)
+        {
+            SetStatus("Checking that For Honor has exited…");
+            if (!await CleanupGate.VerifyAbsenceAsync(delegate { return (bool?)GameExists(); }))
+            { FinishAction(); SetStatus("Another instance appeared. Launch cancelled."); return; }
+        }
+        SetStatus("Checking anti-cheat cleanup…");
+        var ready = await CleanupRunner(CleanupProbe);
+        if (IsDisposed) return;
+        if (ready != CleanupState.Ready) { ShowLaunchBlocked(); return; }
+        if (GameExists()) { FinishAction(); SetStatus("Another instance appeared. Launch cancelled."); return; }
         SetStatus("Finding and starting For Honor…");
         var launchTarget = await Task.Factory.StartNew(delegate
         {
-            return GameLocator.FindLaunchTarget(preferences.LaunchPlatform);
+            return TargetFinder(preferences.LaunchPlatform);
         });
         if (launchTarget == null)
         {
@@ -444,13 +495,41 @@ internal sealed partial class MainForm : Form
             isRunning = false;
             return;
         }
-        launchTarget.Start();
+        if (GameExists()) { FinishAction(); SetStatus("Another instance appeared. Launch cancelled."); return; }
+        LaunchSender(launchTarget);
         IncidentReporting.Record("launch", preferences.LaunchPlatform.ToString());
         waitingForGameStart = true;
+        ObserveSentLaunch();
         SetStatus("Launch sent through " + launchTarget.DisplayName + ".");
         isRunning = false;
         SetButtonsEnabled(true);
         RefreshGameState();
+    }
+
+    private async Task CompleteCleanRestartAsync()
+    {
+        if (GameExists()) { FinishAction(); SetStatus("For Honor is still present. Restart cancelled."); return; }
+        SetStatus("Stopping Ubisoft Connect…");
+        if (!await StopProcessesAsync(ProcessActions.UbisoftProcesses, ActionKind.CleanRestart)) return;
+        await LaunchGameAsync(true);
+    }
+
+    private async Task CompleteStopBothAsync()
+    {
+        if (!await CleanupGate.VerifyAbsenceAsync(delegate { return (bool?)GameExists(); }))
+        { FinishAction(); SetStatus("Game exit is not verified. Ubisoft was left running."); return; }
+        SetStatus("Stopping Ubisoft Connect…");
+        if (!await StopProcessesAsync(ProcessActions.UbisoftProcesses, ActionKind.CloseBoth)) return;
+        FinishAction(); SetStatus("For Honor and Ubisoft closed.");
+    }
+
+    private async void ObserveSentLaunch()
+    {
+        bool observed = await coordinator.ObserveLaunchAsync(LaunchObserved);
+        if (IsDisposed || observed) return;
+        waitingForGameStart = false;
+        IncidentReporting.Record("launch", "timeout");
+        if (!isRunning && !recoveryVisible) { RefreshGameState(); SetStatus("Launch not confirmed. You can retry."); }
     }
 
     private async Task LaunchUbisoftAsync()
@@ -484,7 +563,8 @@ internal sealed partial class MainForm : Form
 
     private void ToggleSettings()
     {
-        if (recoveryVisible) return;
+        if (recoveryVisible || accountBusy) return;
+        if (accountsPanel != null) accountsPanel.Visible = false;
         showingSettings = !showingSettings;
         if (showingSettings) EnsureSettingsControls();
         mainPanel.Visible = !showingSettings;
@@ -607,8 +687,8 @@ internal sealed partial class MainForm : Form
         toolTips.SetToolTip(closeButton, "Start or stop For Honor.");
         toolTips.SetToolTip(restartButton, "Close For Honor and launch it again.");
         toolTips.SetToolTip(ubisoftToggleButton, "Start Ubisoft Connect, or stop it when it is running.");
-        toolTips.SetToolTip(ubisoftRestartButton, "Stop and reopen Ubisoft Connect.");
-        toolTips.SetToolTip(cleanRestartButton, "Stop the game, anti-cheat, and Ubisoft, then launch the game.");
+        toolTips.SetToolTip(ubisoftRestartButton, "Stop and reopen Ubisoft Connect when For Honor is not running.");
+        toolTips.SetToolTip(cleanRestartButton, "Immediately close the game, then stop Ubisoft and reopen the game after cleanup.");
     }
 
     private void ConfigureSettingsToolTips()
@@ -627,10 +707,18 @@ internal sealed partial class MainForm : Form
     private ContextMenuStrip CreateTrayMenu()
     {
         var menu = new ContextMenuStrip();
+        var pointerTimer = new Timer { Interval = 50 };
+        var menuOpenTime = new Stopwatch();
+        var pointerDismissal = new TrayPointerDismissal();
         trayGameToggleItem = new ToolStripMenuItem("Open For Honor");
         trayGameRestartItem = new ToolStripMenuItem("Restart For Honor");
         trayUbisoftToggleItem = new ToolStripMenuItem("Start Ubisoft");
         trayUbisoftRestartItem = new ToolStripMenuItem("Restart Ubisoft");
+        trayStopBothItem = new ToolStripMenuItem("Stop For Honor and Ubisoft");
+        trayAccountsItem = new ToolStripMenuItem("Switch accounts");
+        trayAccountsItem.DropDownItems.Add(new ToolStripMenuItem("Loading…") { Enabled = false });
+        trayAccountsItem.DropDownOpening += delegate { PopulateTrayAccounts(); };
+        trayStopBothItem.Click += async delegate { await RunActionAsync(ActionKind.CloseBoth); };
 
         trayGameToggleItem.Click += async delegate
         {
@@ -645,6 +733,8 @@ internal sealed partial class MainForm : Form
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(trayUbisoftToggleItem);
         menu.Items.Add(trayUbisoftRestartItem);
+        menu.Items.Add(trayStopBothItem);
+        menu.Items.Add(trayAccountsItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Open Quick Actions", null, delegate { RestoreMainApplication(); });
         menu.Items.Add("Settings", null, delegate
@@ -655,7 +745,62 @@ internal sealed partial class MainForm : Form
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit", null, delegate { BeginFadeOut(); });
         menu.Opening += delegate { UpdateTrayMenu(); };
+        menu.Opened += delegate
+        {
+            pointerDismissal.Reset();
+            menuOpenTime.Restart();
+            pointerTimer.Start();
+        };
+        var accountDropDown = trayAccountsItem.DropDown;
+        ToolStripDropDownClosingEventHandler keepOpenOnFocusChange = delegate(object sender, ToolStripDropDownClosingEventArgs args)
+        {
+            if (args.CloseReason != ToolStripDropDownCloseReason.AppFocusChange) return;
+            args.Cancel = IsTrayPointerOverMenu(menu, accountDropDown, Cursor.Position)
+                || menuOpenTime.ElapsedMilliseconds < 300;
+        };
+        menu.Closing += keepOpenOnFocusChange;
+        accountDropDown.Closing += keepOpenOnFocusChange;
+        pointerTimer.Tick += delegate
+        {
+            bool pointerOverMenu = IsTrayPointerOverMenu(menu, accountDropDown, Cursor.Position);
+            if (pointerDismissal.ShouldClose(pointerOverMenu, menuOpenTime.ElapsedMilliseconds)) menu.Close();
+        };
+        menu.Closed += delegate { pointerTimer.Stop(); };
+        menu.Disposed += delegate { pointerTimer.Dispose(); };
         return menu;
+    }
+
+    internal sealed class TrayPointerDismissal
+    {
+        private bool pointerEntered;
+        private long? outsideSince;
+
+        internal void Reset()
+        {
+            pointerEntered = false;
+            outsideSince = null;
+        }
+
+        internal bool ShouldClose(bool pointerOverMenu, long elapsedMilliseconds)
+        {
+            if (pointerOverMenu)
+            {
+                pointerEntered = true;
+                outsideSince = null;
+            }
+            else if (pointerEntered && !outsideSince.HasValue)
+            {
+                outsideSince = elapsedMilliseconds;
+            }
+
+            return outsideSince.HasValue && elapsedMilliseconds - outsideSince.Value >= 300;
+        }
+    }
+
+    private static bool IsTrayPointerOverMenu(ContextMenuStrip menu, ToolStripDropDown accounts, Point pointer)
+    {
+        return (menu.Visible && menu.Bounds.Contains(pointer))
+            || (accounts.Visible && accounts.Bounds.Contains(pointer));
     }
 
     private void UpdateTrayMenu()
@@ -667,6 +812,8 @@ internal sealed partial class MainForm : Form
         trayGameToggleItem.Enabled = !isRunning;
         trayUbisoftToggleItem.Enabled = !isRunning;
         trayUbisoftRestartItem.Enabled = !isRunning;
+        trayStopBothItem.Enabled = !isRunning;
+        trayAccountsItem.Enabled = !isRunning && !coordinator.LaunchOutstanding;
         if (trayIcon != null)
             trayIcon.Text = gameIsRunning ? "For Honor is running" : "For Honor Quick Actions";
     }
@@ -678,6 +825,7 @@ internal sealed partial class MainForm : Form
 
     private void SetButtonsEnabled(bool enabled)
     {
+        accountsButton.Enabled = enabled;
         closeButton.Enabled = enabled;
         restartButton.Enabled = enabled && gameIsRunning;
         ubisoftToggleButton.Enabled = enabled;
@@ -685,10 +833,13 @@ internal sealed partial class MainForm : Form
         cleanRestartButton.Enabled = enabled;
         settingsButton.Enabled = enabled;
         overlayButton.Enabled = enabled && gameIsRunning && forHonorScreen != null;
+        if (gameOverlay != null) gameOverlay.Enabled = enabled;
+        UpdateTrayMenu();
     }
 
     private async void RefreshGameState()
     {
+        if (SuppressBackgroundRefresh) return;
         if (isRunning || recoveryVisible || stateRefreshPending) return;
         stateRefreshPending = true;
         GameStateSnapshot snapshot;
@@ -712,6 +863,7 @@ internal sealed partial class MainForm : Form
             IncidentReporting.Record("observation", snapshot.GameScreen != null ? "window-present" : snapshot.GameRunning ? "process-present" : "absent");
 
         gameIsRunning = snapshot.GameRunning;
+        UpdateAccountAction();
         forHonorScreen = snapshot.GameScreen;
         if (displayedUbisoftRunning != snapshot.UbisoftRunning)
         {
@@ -733,7 +885,7 @@ internal sealed partial class MainForm : Form
             cleanRestartButton.Text = "Clean restart (game + Ubisoft)";
             var gameWindowReady = forHonorScreen != null;
             if (gameWindowReady) waitingForGameStart = false;
-            if (!showingSettings)
+            if (!showingSettings && (accountsPanel == null || !accountsPanel.Visible))
             {
                 stateLabel.Text = gameWindowReady ? "For Honor is running" : "For Honor is starting";
                 stateDot.ForeColor = gameWindowReady ? Color.FromArgb(59, 223, 105) : Color.FromArgb(236, 183, 59);
@@ -760,7 +912,7 @@ internal sealed partial class MainForm : Form
             }
             restartButton.Enabled = false;
             cleanRestartButton.Text = "Clean restart (Ubisoft + open game)";
-            if (!showingSettings)
+            if (!showingSettings && (accountsPanel == null || !accountsPanel.Visible))
             {
                 stateLabel.Text = waitingForGameStart ? "For Honor is starting" : "For Honor is not running";
                 stateDot.ForeColor = waitingForGameStart
@@ -828,7 +980,7 @@ internal sealed partial class MainForm : Form
 
     private async void BeginFadeOut()
     {
-        if (isFadingOut) return;
+        if (isFadingOut || accountBusy) return;
         isFadingOut = true;
         Show();
         WindowState = FormWindowState.Normal;
@@ -845,15 +997,30 @@ internal sealed partial class MainForm : Form
         Close();
     }
 
+    protected override void OnSizeChanged(EventArgs args)
+    {
+        base.OnSizeChanged(args);
+        if (preferences == null || WindowState == FormWindowState.Minimized ||
+            ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+
+        using (var shape = EdgeFadeAppearance.RoundedRectangle(ClientRectangle, WindowCornerRadius))
+            Region = new Region(shape);
+    }
+
     protected override void OnPaint(PaintEventArgs args)
     {
         base.OnPaint(args);
+        var bounds = new RectangleF(0.5f, 0.5f, ClientSize.Width - 1, ClientSize.Height - 1);
+        if (bounds.Width <= 0 || bounds.Height <= 0) return;
+        args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var shape = EdgeFadeAppearance.RoundedRectangle(bounds, WindowCornerRadius))
         using (var pen = new Pen(Color.FromArgb(100, preferences.AccentColor), 1F))
-            args.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            args.Graphics.DrawPath(pen, shape);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs args)
     {
+        if (accountBusy) { args.Cancel = true; return; }
         if (!isFadingOut && args.CloseReason == CloseReason.UserClosing)
         {
             args.Cancel = true;
@@ -861,6 +1028,7 @@ internal sealed partial class MainForm : Form
             return;
         }
         trayIcon.Visible = false;
+        trayIcon.ContextMenuStrip.Dispose();
         trayIcon.Dispose();
         ClearUnresolved();
         if (gameOverlay != null) gameOverlay.Dispose();
@@ -873,6 +1041,8 @@ internal sealed partial class MainForm : Form
         return Color.FromArgb(Math.Min(255, color.R + amount), Math.Min(255, color.G + amount), Math.Min(255, color.B + amount));
     }
 
-    internal enum ActionKind { Close, Open, Restart, UbisoftToggle, UbisoftRestart, CleanRestart }
+    internal enum ActionKind { Close, Open, Restart, UbisoftToggle, UbisoftRestart, CleanRestart, CloseBoth }
+
+    internal void ActivateExistingInstance() { RestoreMainApplication(); Activate(); }
 }
 }

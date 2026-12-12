@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -50,33 +50,23 @@ internal static class ProcessActions
     public static readonly string[] UbisoftProcesses =
     {
         "upc", "UbisoftGameLauncher", "UbisoftGameLauncher64",
-        "UbisoftConnect", "UbisoftConnectWebCore", "UplayWebCore"
+        "UbisoftConnect", "UbisoftConnectWebCore", "UplayWebCore", "UplayService"
     };
 
-    // These cover the process names used by Ubisoft Connect and both generations of Easy Anti-Cheat.
-    public static readonly string[] CleanRestartProcesses =
+    public static StopResult Stop(IEnumerable<string> processNames, bool requireQuiet = true)
     {
-        "forhonor", "EasyAntiCheat", "EasyAntiCheat_EOS",
-        "upc", "UbisoftGameLauncher", "UbisoftGameLauncher64",
-        "UbisoftConnect", "UbisoftConnectWebCore", "UplayWebCore"
-    };
-
-    public static StopResult Stop(IEnumerable<string> processNames)
-    {
-        return ProcessStopper.Stop(processNames, StopTimeoutMilliseconds, QuietPeriodMilliseconds);
+        return ProcessStopper.Stop(processNames, StopTimeoutMilliseconds, requireQuiet ? QuietPeriodMilliseconds : 0);
     }
 
-    public static bool IsForHonorRunning()
+    public static bool IsForHonorRunning() { return ForHonorPresence() != false; }
+
+    public static bool? ForHonorPresence()
     {
-        try
+        try { return ProcessCatalog.Read().Any(p => p.Name.Equals("forhonor", StringComparison.OrdinalIgnoreCase)); }
+        catch (System.ComponentModel.Win32Exception ex)
         {
-            var processes = Process.GetProcessesByName("forhonor");
-            foreach (var process in processes) process.Dispose();
-            return processes.Length > 0;
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            return false;
+            IncidentReporting.Record("enumeration", "unavailable", 0, ex.NativeErrorCode);
+            return null; // Unknown must not permit a launch or Ubisoft shutdown.
         }
     }
 
@@ -153,19 +143,13 @@ internal static class ProcessActions
 
     private static bool AreAnyRunning(IEnumerable<string> processNames)
     {
-        foreach (var name in processNames)
+        try
         {
-            try
-            {
-                var processes = Process.GetProcessesByName(name);
-                var anyRunning = processes.Length > 0;
-                foreach (var process in processes) process.Dispose();
-                if (anyRunning) return true;
-            }
-            catch (System.ComponentModel.Win32Exception) { /* Process enumeration can race with exits. */ }
+            var names = new HashSet<string>(processNames, StringComparer.OrdinalIgnoreCase);
+            return ProcessCatalog.Read().Any(p => names.Contains(p.Name));
         }
-
-        return false;
+        catch (System.ComponentModel.Win32Exception ex)
+        { IncidentReporting.Record("enumeration", "unavailable", 0, ex.NativeErrorCode); return true; }
     }
 }
 }
